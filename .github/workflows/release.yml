@@ -54,9 +54,16 @@ jobs:
           fetched() { sed -n 's/.*"fetched": *"\([^"]*\)".*/\1/p' "$1" 2>/dev/null || true; }
           # Only artifacts of this repository's own runs on the default branch: a pull request from a fork can upload one too
           id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$ARTIFACT&per_page=100" --jq "[.artifacts[] | select(.expired == false and .workflow_run.head_branch == \"$BRANCH\" and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // empty")
+          SRC_REPO=$GITHUB_REPOSITORY
+          if [ -z "$id" ] && [ "$GITHUB_REPOSITORY" != "gyroflow/gyroflow" ]; then
+            # Fork without its own stored SDK yet: take the one stored by the upstream repository
+            SRC_REPO=gyroflow/gyroflow
+            id=$(gh api "repos/$SRC_REPO/actions/artifacts?name=$ARTIFACT&per_page=100" --jq "[.artifacts[] | select(.expired == false and .workflow_run.head_branch == \"master\" and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // empty" || true)
+          fi
           if [ -z "$id" ]; then echo "No $ARTIFACT artifact to take"; exit 0; fi
+          echo "Taking $ARTIFACT artifact $id from $SRC_REPO"
           rm -rf mdk-stored && mkdir mdk-stored
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > mdk-stored/artifact.zip
+          gh api "repos/$SRC_REPO/actions/artifacts/$id/zip" > mdk-stored/artifact.zip
           unzip -q mdk-stored/artifact.zip -d mdk-stored
           tar -xf mdk-stored/mdk-sdk.tar -C mdk-stored
           stored=$(fetched mdk-stored/mdk-sdk/gyroflow-mdk.json)
