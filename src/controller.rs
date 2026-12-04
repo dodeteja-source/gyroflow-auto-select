@@ -205,6 +205,7 @@ pub struct Controller {
     set_video_rotation: qt_method!(fn(&self, angle: f64)),
 
     set_trim_ranges: qt_method!(fn(&self, trim_ranges: QString)),
+    auto_select_trim_ranges: qt_method!(fn(&self, params_json: QString) -> QString),
 
     set_output_size: qt_method!(fn(&self, width: usize, height: usize)),
 
@@ -1874,6 +1875,25 @@ impl Controller {
         self.stabilizer.set_trim_ranges(ranges);
         self.request_recompute();
         self.chart_data_changed();
+    }
+
+    /// Analyze the camera motion and return the steady parts of the clip as JSON:
+    /// `{ "ranges": [[start, end], ...], "details": [{start, end, shake, pan, score}, ...] }` (normalized 0..1)
+    fn auto_select_trim_ranges(&self, params_json: QString) -> QString {
+        let params: gyroflow_core::auto_trim::AutoTrimParams = serde_json::from_str(&params_json.to_string()).unwrap_or_default();
+        let duration_ms = self.stabilizer.params.read().duration_ms;
+        let ranges = {
+            let gyro = self.stabilizer.gyro.read();
+            if !gyro.has_motion() || duration_ms <= 0.0 {
+                Vec::new()
+            } else {
+                gyroflow_core::auto_trim::auto_select(&gyro, duration_ms, &params)
+            }
+        };
+        QString::from(serde_json::json!({
+            "ranges": ranges.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>(),
+            "details": ranges,
+        }).to_string())
     }
 
     fn offset_at_video_timestamp(&self, timestamp_us: i64) -> f64 {

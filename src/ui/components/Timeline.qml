@@ -772,6 +772,16 @@ Item {
                         }
                     }
                     Action {
+                        iconName: "star";
+                        text: qsTr("Auto-select good parts...");
+                        onTriggered: {
+                            const el = Qt.createComponent("../AutoTrimDialog.qml").createObject(window, { timeline: root });
+                            if (!el) { console.error("Failed to create AutoTrimDialog"); return; }
+                            el.opened = true;
+                            window.isDialogOpened = true;
+                        }
+                    }
+                    Action {
                         enabled: root.trimActive;
                         iconName: "close;#f67575";
                         text: qsTr("Clear all");
