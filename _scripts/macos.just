@@ -341,6 +341,9 @@ deploy *param:
             codesign -vvvv --strict --options runtime --timestamp --force -s $SIGNING_FINGERPRINT $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app
 
             codesign -vvvv --deep --verify $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app
+        else
+            # No certificate (e.g. a fork's CI): ad-hoc sign, which Apple Silicon needs to run the binaries at all
+            codesign --force --deep -s - $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app || true
         fi
 
         if [ -z "$DONT_BUILD_DMG" ]; then

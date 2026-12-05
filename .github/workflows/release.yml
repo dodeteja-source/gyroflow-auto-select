@@ -98,6 +98,7 @@ jobs:
 
       - name: Install Mac certificates
         if: ${{ matrix.targets.os == 'macos-13' || matrix.targets.os == 'macos-15' || matrix.targets.os == 'macos-15' || matrix.targets.os == 'macos-26' }}
+        continue-on-error: ${{ github.repository != 'gyroflow/gyroflow' }} # forks have no signing certificates
         uses: apple-actions/import-codesign-certs@v3
         with:
           p12-file-base64: ${{ secrets.MACOS_CERTIFICATES }}
@@ -142,6 +143,7 @@ jobs:
           sudo pfctl -E
           just install-deps
           just deploy universal
+          if [ -z "$SIGNING_FINGERPRINT" ]; then echo "No signing certificate: the app is ad-hoc signed and not notarized"; exit 0; fi
           xcrun notarytool submit --wait --apple-id ${{ secrets.MACOS_ACCOUNT_USER }} --team-id ${{ secrets.MACOS_TEAM }} --password ${{ secrets.MACOS_ACCOUNT_PASS }} ${{ github.workspace }}/_deployment/_binaries/Gyroflow-mac-universal.dmg
           xcrun stapler staple --verbose ${{ github.workspace }}/_deployment/_binaries/Gyroflow-mac-universal.dmg
 
