@@ -342,8 +342,15 @@ deploy *param:
 
             codesign -vvvv --deep --verify $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app
         else
-            # No certificate (e.g. a fork's CI): ad-hoc sign, which Apple Silicon needs to run the binaries at all
-            codesign --force --deep -s - $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app || true
+            # No certificate (e.g. a fork's CI): ad-hoc sign every binary, inside out, the same way as above.
+            # Apple Silicon refuses to load any binary whose signature is missing or broken.
+            find $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app/Contents \( -name "*.dylib" -or -name "*.so" -or -path "*/Versions/A/*" \) -and ! \( \
+                -path "*/Headers/*" -or -path "*/A/Resources/*" -or -name "CodeResources" -or -name "module.modulemap" \) -type f | sort | xargs -r \
+                codesign --force -s -
+            find $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app/Contents -name "*.framework" -type d -prune | sort | xargs -r codesign --force -s -
+            codesign --force -s - $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app/Contents/MacOS/gyroflow
+            codesign --force -s - $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app
+            codesign -vvvv --deep --strict --verify $PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app
         fi
 
         if [ -z "$DONT_BUILD_DMG" ]; then
