@@ -354,6 +354,9 @@ deploy *param:
         fi
 
         if [ -z "$DONT_BUILD_DMG" ]; then
+            # Installed next to the original Gyroflow, under its own name (the bundle id in Info.plist differs too)
+            rm -rf "$PROJECT_DIR/_deployment/_binaries/mac/Gyroflow Auto Select.app"
+            mv "$PROJECT_DIR/_deployment/_binaries/mac/Gyroflow.app" "$PROJECT_DIR/_deployment/_binaries/mac/Gyroflow Auto Select.app"
             ln -sf /Applications "$PROJECT_DIR/_deployment/_binaries/mac/Applications"
 
             for i in 1 2 3 4 5 6 7 8 9 10
@@ -362,7 +365,7 @@ deploy *param:
                 sudo pkill -9 XProtect >/dev/null || true
                 while pgrep XProtect; do sleep 3; done;
 
-                hdiutil create "$PROJECT_DIR/_deployment/_binaries/Gyroflow-mac-universal.dmg" -volname "Gyroflow v{{ProjectVersion}}" -fs HFS+ -srcfolder "$PROJECT_DIR/_deployment/_binaries/mac/" -ov -format UDZO -imagekey zlib-level=9 || true
+                hdiutil create "$PROJECT_DIR/_deployment/_binaries/Gyroflow-mac-universal.dmg" -volname "Gyroflow Auto Select v{{ProjectVersion}}" -fs HFS+ -srcfolder "$PROJECT_DIR/_deployment/_binaries/mac/" -ov -format UDZO -imagekey zlib-level=9 || true
 
                 if [ -f "$PROJECT_DIR/_deployment/_binaries/Gyroflow-mac-universal.dmg" ]; then
                     break
