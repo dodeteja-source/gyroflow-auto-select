@@ -206,6 +206,11 @@ pub struct Controller {
 
     set_trim_ranges: qt_method!(fn(&self, trim_ranges: QString)),
     auto_select_trim_ranges: qt_method!(fn(&self, params_json: QString) -> QString),
+    analyze_visuals: qt_method!(fn(&mut self)),
+    cancel_visual_analysis: qt_method!(fn(&self)),
+    has_visual_analysis: qt_method!(fn(&self) -> bool),
+    visual_analysis_progress: qt_signal!(progress: f64),
+    visual_analysis_finished: qt_signal!(ok: bool, message: QString),
 
     set_output_size: qt_method!(fn(&self, width: usize, height: usize)),
 
@@ -361,6 +366,10 @@ pub struct Controller {
 
     /// The unofficial profile `load_focal_length_profile` replaced, for `restore_lens_profile`
     replaced_lens_profile: Option<core::lens_profile::LensProfile>,
+
+    /// Per-frame measurements of `analyze_visuals`, with the url of the video they belong to
+    visual_frames: Arc<parking_lot::Mutex<Option<(String, Vec<core::visual_analysis::VisualFrame>)>>>,
+    visual_cancel: Arc<AtomicBool>,
 
     pub stabilizer: Arc<StabilizationManager>,
 }
@@ -1882,18 +1891,99 @@ impl Controller {
     fn auto_select_trim_ranges(&self, params_json: QString) -> QString {
         let params: gyroflow_core::auto_trim::AutoTrimParams = serde_json::from_str(&params_json.to_string()).unwrap_or_default();
         let duration_ms = self.stabilizer.params.read().duration_ms;
+        let url = self.stabilizer.input_file.read().url.clone();
+        let visual = self.visual_frames.lock();
+        let frames = visual.as_ref().filter(|(u, _)| *u == url).map(|(_, f)| f.as_slice());
         let ranges = {
             let gyro = self.stabilizer.gyro.read();
-            if !gyro.has_motion() || duration_ms <= 0.0 {
+            let gyro = if gyro.has_motion() { Some(&*gyro) } else { None };
+            if duration_ms <= 0.0 || (gyro.is_none() && frames.is_none()) {
                 Vec::new()
             } else {
-                gyroflow_core::auto_trim::auto_select(&gyro, duration_ms, &params)
+                gyroflow_core::auto_trim::auto_select(gyro, duration_ms, &params, frames)
             }
         };
         QString::from(serde_json::json!({
             "ranges": ranges.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>(),
             "details": ranges,
         }).to_string())
+    }
+
+    fn has_visual_analysis(&self) -> bool {
+        let url = self.stabilizer.input_file.read().url.clone();
+        self.visual_frames.lock().as_ref().map(|(u, f)| *u == url && !f.is_empty()).unwrap_or(false)
+    }
+
+    fn cancel_visual_analysis(&self) {
+        self.visual_cancel.store(true, SeqCst);
+    }
+
+    /// Decode every frame of the video at a small size and measure it (lighting, strobe, color, sharpness) for
+    /// `auto_select_trim_ranges`. Reports `visual_analysis_progress` and then `visual_analysis_finished`.
+    fn analyze_visuals(&mut self) {
+        let input_file = self.stabilizer.input_file.read().clone();
+        let duration_ms = self.stabilizer.params.read().duration_ms;
+        let gpu_decoding = self.stabilizer.gpu_decoding.load(SeqCst);
+        let store = self.visual_frames.clone();
+        let cancel = self.visual_cancel.clone();
+        cancel.store(false, SeqCst);
+
+        let progress = util::qt_queued_callback_mut(QPointer::from(self as &Self), |this, p: f64| {
+            this.visual_analysis_progress(p);
+        });
+        let finished = util::qt_queued_callback_mut(QPointer::from(self as &Self), |this, (ok, message): (bool, String)| {
+            this.visual_analysis_finished(ok, QString::from(message));
+        });
+
+        core::run_threaded(move || {
+            let mut decoder_options = ffmpeg_next::Dictionary::new();
+            if input_file.image_sequence_fps > 0.0 {
+                let fps = rendering::fps_to_rational(input_file.image_sequence_fps);
+                decoder_options.set("framerate", &format!("{}/{}", fps.numerator(), fps.denominator()));
+            }
+            if input_file.image_sequence_start > 0 {
+                decoder_options.set("start_number", &format!("{}", input_file.image_sequence_start));
+            }
+            decoder_options.set("scale", "320x180");
+
+            let frames = Arc::new(parking_lot::Mutex::new(Vec::<core::visual_analysis::VisualFrame>::new()));
+            let result = match VideoProcessor::from_file(&input_file.url, gpu_decoding, 0, Some(decoder_options)) {
+                Ok(mut proc) => {
+                    let frames2 = frames.clone();
+                    let progress2 = progress.clone();
+                    let mut last_reported = -1.0;
+                    proc.on_frame(move |timestamp_us, input_frame, _output_frame, converter, _rate_control| {
+                        let w = 160u32;
+                        let h = ((w as u64 * input_frame.height() as u64) / (input_frame.width() as u64).max(1)).max(4) as u32;
+                        let small = converter.scale(input_frame, ffmpeg_next::format::Pixel::RGB24, w, h)?;
+                        let ts_ms = timestamp_us as f64 / 1000.0;
+                        let f = core::visual_analysis::analyze_frame(ts_ms, small.plane_width(0) as usize, small.plane_height(0) as usize, small.stride(0), small.data(0));
+                        frames2.lock().push(f);
+                        if duration_ms > 0.0 {
+                            let p = (ts_ms / duration_ms).clamp(0.0, 1.0);
+                            if p - last_reported >= 0.01 { last_reported = p; progress2(p); }
+                        }
+                        Ok(())
+                    });
+                    proc.start_decoder_only(Vec::new(), cancel.clone()).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string())
+            };
+            let frames = std::mem::take(&mut *frames.lock());
+            if cancel.load(SeqCst) {
+                return finished((false, "Cancelled".to_string()));
+            }
+            match result {
+                Ok(()) if !frames.is_empty() => {
+                    let n = frames.len();
+                    *store.lock() = Some((input_file.url.clone(), frames));
+                    progress(1.0);
+                    finished((true, format!("{n}")));
+                }
+                Ok(()) => finished((false, "No frames could be decoded".to_string())),
+                Err(e) => finished((false, e)),
+            }
+        });
     }
 
     fn offset_at_video_timestamp(&self, timestamp_us: i64) -> f64 {

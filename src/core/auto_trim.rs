@@ -13,6 +13,7 @@
 
 use nalgebra::Vector3;
 use crate::gyro_source::GyroSource;
+use crate::visual_analysis::{ VisualFrame, VisualParams, VisualScores };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -35,6 +36,12 @@ pub struct AutoTrimParams {
     pub max_clips: usize,
     /// Multiplier of the clip's median shake used when `max_shake` is automatic.
     pub auto_sensitivity: f64,
+    /// Also use the visual analysis (lighting, strobe, color, sharpness), when it is available
+    pub use_visual: bool,
+    /// With the visual analysis: keep only this percentage of the clip with the best visual score (of the parts
+    /// that pass the motion checks)
+    pub keep_best_percent: f64,
+    pub visual: VisualParams,
 }
 
 impl Default for AutoTrimParams {
@@ -49,6 +56,9 @@ impl Default for AutoTrimParams {
             padding_s: 0.1,
             max_clips: 0,
             auto_sensitivity: 1.5,
+            use_visual: true,
+            keep_best_percent: 50.0,
+            visual: VisualParams::default(),
         }
     }
 }
@@ -65,6 +75,12 @@ pub struct AutoTrimRange {
     pub pan: f64,
     /// Quality score (higher is better)
     pub score: f64,
+    /// Average visual score (0..1), 0 without the visual analysis
+    pub visual: f64,
+    /// Average lighting score (0..1)
+    pub lighting: f64,
+    /// Average strobe flashes per second
+    pub strobe_rate: f64,
 }
 
 const SAMPLE_RATE_HZ: f64 = 100.0;
@@ -127,8 +143,9 @@ pub fn compute_metrics(omega: &[Vector3<f64>], sample_rate: f64) -> (Vec<f64>, V
 }
 
 /// Select good ranges from per-sample metrics. Pure function, independent of the gyro source.
-pub fn select_ranges(shake: &[f64], pan: &[f64], sample_rate: f64, params: &AutoTrimParams) -> Vec<AutoTrimRange> {
-    let n = shake.len().min(pan.len());
+pub fn select_ranges(shake: &[f64], pan: &[f64], sample_rate: f64, params: &AutoTrimParams, visual: Option<&VisualScores>) -> Vec<AutoTrimRange> {
+    let visual = visual.filter(|v| params.use_visual && !v.score.is_empty());
+    let n = match visual { Some(v) => shake.len().min(pan.len()).min(v.score.len()), None => shake.len().min(pan.len()) };
     if n == 0 { return Vec::new(); }
     let to_samples = |s: f64| (s.max(0.0) * sample_rate).round() as usize;
 
@@ -146,6 +163,23 @@ pub fn select_ranges(shake: &[f64], pan: &[f64], sample_rate: f64, params: &Auto
         shake[i] <= max_shake &&
         (params.max_pan_speed <= 0.0 || pan[i] <= params.max_pan_speed)
     }).collect();
+
+    // Visual: never too dark, and only the best part of what passed the motion checks
+    if let Some(v) = visual {
+        for i in 0..n { if v.too_dark[i] { good[i] = false; } }
+        let keep = (params.keep_best_percent / 100.0).clamp(0.0, 1.0);
+        if keep < 1.0 {
+            // Smoothed over ~1 s, so that one frame doesn't cut a clip
+            let smooth = moving_average(&v.score[..n], (sample_rate * 0.5).round() as usize);
+            let mut candidates: Vec<f64> = (0..n).filter(|&i| good[i]).map(|i| smooth[i]).collect();
+            if !candidates.is_empty() {
+                candidates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let idx = (((1.0 - keep) * candidates.len() as f64).floor() as usize).min(candidates.len() - 1);
+                let threshold = candidates[idx];
+                for i in 0..n { if smooth[i] < threshold { good[i] = false; } }
+            }
+        }
+    }
 
     // Bridge short bad gaps between good parts
     let gap = to_samples(params.merge_gap_s);
@@ -195,14 +229,25 @@ pub fn select_ranges(shake: &[f64], pan: &[f64], sample_rate: f64, params: &Auto
         let len = (e - s) as f64;
         let avg_shake = shake[s..e].iter().sum::<f64>() / len;
         let avg_pan   = pan[s..e].iter().sum::<f64>() / len;
-        // Longer and steadier is better
-        let score = (len / sample_rate) / (1.0 + avg_shake / max_shake);
+        let avg = |v: &[f64]| v[s..e].iter().sum::<f64>() / len;
+        let (vis, lighting, strobe_rate) = match visual {
+            Some(v) => (avg(&v.score), avg(&v.lighting), avg(&v.strobe_rate)),
+            None => (0.0, 0.0, 0.0)
+        };
+        // Longer and steadier is better; with the visual analysis, better looking matters most
+        let score = match visual {
+            Some(_) => vis * (len / sample_rate).sqrt() / (1.0 + avg_shake / max_shake),
+            None => (len / sample_rate) / (1.0 + avg_shake / max_shake),
+        };
         Some(AutoTrimRange {
             start: s as f64 / n as f64,
             end: e as f64 / n as f64,
             shake: avg_shake,
             pan: avg_pan,
             score,
+            visual: vis,
+            lighting,
+            strobe_rate,
         })
     }).collect();
 
@@ -214,11 +259,17 @@ pub fn select_ranges(shake: &[f64], pan: &[f64], sample_rate: f64, params: &Auto
     ranges
 }
 
-/// Analyze the loaded gyro data and return the good ranges, normalized to the clip duration.
-pub fn auto_select(gyro: &GyroSource, duration_ms: f64, params: &AutoTrimParams) -> Vec<AutoTrimRange> {
-    let omega = sample_angular_velocity(gyro, duration_ms);
-    let (shake, pan) = compute_metrics(&omega, SAMPLE_RATE_HZ);
-    select_ranges(&shake, &pan, SAMPLE_RATE_HZ, params)
+/// Analyze the loaded gyro data (when there is any) and the visual measurements (when given) and return the good
+/// ranges, normalized to the clip duration.
+pub fn auto_select(gyro: Option<&GyroSource>, duration_ms: f64, params: &AutoTrimParams, frames: Option<&[VisualFrame]>) -> Vec<AutoTrimRange> {
+    let n = (duration_ms / (1000.0 / SAMPLE_RATE_HZ)).floor() as usize;
+    if n < 2 { return Vec::new(); }
+    let (shake, pan) = match gyro {
+        Some(gyro) => compute_metrics(&sample_angular_velocity(gyro, duration_ms), SAMPLE_RATE_HZ),
+        None => (vec![0.0; n], vec![0.0; n]),
+    };
+    let visual = frames.filter(|f| !f.is_empty()).map(|f| crate::visual_analysis::score_samples(f, shake.len(), SAMPLE_RATE_HZ, &params.visual));
+    select_ranges(&shake, &pan, SAMPLE_RATE_HZ, params, visual.as_ref())
 }
 
 #[cfg(test)]
@@ -233,7 +284,7 @@ mod tests {
     fn steady_clip_is_one_range() {
         let shake = vec![1.0; 1000];
         let pan = vec![5.0; 1000];
-        let r = select_ranges(&shake, &pan, 100.0, &params());
+        let r = select_ranges(&shake, &pan, 100.0, &params(), None);
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].start, r[0].end), (0.0, 1.0));
     }
@@ -243,7 +294,7 @@ mod tests {
         // 0-3s good, 3-5s shaky, 5-10s good
         let shake: Vec<f64> = (0..1000).map(|i| if (300..500).contains(&i) { 50.0 } else { 1.0 }).collect();
         let pan = vec![0.0; 1000];
-        let r = select_ranges(&shake, &pan, 100.0, &params());
+        let r = select_ranges(&shake, &pan, 100.0, &params(), None);
         assert_eq!(r.len(), 2);
         assert!((r[0].end - 0.3).abs() < 1e-9);
         assert!((r[1].start - 0.5).abs() < 1e-9);
@@ -254,7 +305,7 @@ mod tests {
         // tiny 0.1 s bump at 2 s should be bridged; 0.5 s good part at the end should be dropped
         let shake: Vec<f64> = (0..1000).map(|i| if (200..210).contains(&i) || (400..950).contains(&i) { 50.0 } else { 1.0 }).collect();
         let pan = vec![0.0; 1000];
-        let r = select_ranges(&shake, &pan, 100.0, &params());
+        let r = select_ranges(&shake, &pan, 100.0, &params(), None);
         assert_eq!(r.len(), 1);
         assert!((r[0].start - 0.0).abs() < 1e-9 && (r[0].end - 0.4).abs() < 1e-9);
     }
@@ -264,11 +315,36 @@ mod tests {
         let shake = vec![1.0; 1000];
         let pan: Vec<f64> = (0..1000).map(|i| if (200..300).contains(&i) || (600..700).contains(&i) { 200.0 } else { 0.0 }).collect();
         let mut p = params();
-        assert_eq!(select_ranges(&shake, &pan, 100.0, &p).len(), 3);
+        assert_eq!(select_ranges(&shake, &pan, 100.0, &p, None).len(), 3);
         p.max_clips = 2;
-        let r = select_ranges(&shake, &pan, 100.0, &p);
+        let r = select_ranges(&shake, &pan, 100.0, &p, None);
         assert_eq!(r.len(), 2);
         assert!(r[0].start < r[1].start);
+    }
+
+    #[test]
+    fn visual_keeps_best_and_rejects_dark() {
+        let shake = vec![1.0; 1000];
+        let pan = vec![0.0; 1000];
+        // 0-3 s dark, 3-6 s ok, 6-10 s best
+        let score: Vec<f64> = (0..1000).map(|i| if i < 300 { 0.0 } else if i < 600 { 0.4 } else { 0.9 }).collect();
+        let v = VisualScores {
+            too_dark: (0..1000).map(|i| i < 300).collect(),
+            lighting: score.clone(), strobe: score.clone(), strobe_rate: vec![0.0; 1000], color: score.clone(), sharpness: score.clone(),
+            score,
+        };
+        let mut p = params();
+        p.keep_best_percent = 100.0;
+        let r = select_ranges(&shake, &pan, 100.0, &p, Some(&v));
+        assert_eq!(r.len(), 1);
+        assert!((r[0].start - 0.3).abs() < 1e-9);
+        p.keep_best_percent = 50.0;
+        let r = select_ranges(&shake, &pan, 100.0, &p, Some(&v));
+        assert_eq!(r.len(), 1);
+        assert!(r[0].start >= 0.6 && r[0].start <= 0.66, "{}", r[0].start);
+        // Without use_visual it is ignored
+        p.use_visual = false;
+        assert_eq!(select_ranges(&shake, &pan, 100.0, &p, Some(&v))[0].start, 0.0);
     }
 
     #[test]
@@ -277,7 +353,7 @@ mod tests {
         let pan = vec![0.0; 1000];
         let mut p = params();
         p.max_duration_s = 4.0;
-        let r = select_ranges(&shake, &pan, 100.0, &p);
+        let r = select_ranges(&shake, &pan, 100.0, &p, None);
         assert_eq!(r.len(), 3); // 4 + 4 + 2
     }
 

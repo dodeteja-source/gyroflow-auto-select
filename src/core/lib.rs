@@ -19,6 +19,7 @@ pub mod filtering;
 pub mod filesystem;
 pub mod gyro_export;
 pub mod auto_trim;
+pub mod visual_analysis;
 pub mod settings;
 
 pub mod gpu;
