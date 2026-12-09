@@ -10,14 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # This fork builds only the macOS app, to get it sooner. The full list:
+        # linux (ubuntu-latest), macos (macos-15), macstore (macos-26), windows, windows-arm, android (windows-2022), ios (macos-26)
         targets: [
-          { os: ubuntu-latest, type: linux },
-          { os: macos-15,      type: macos },
-          { os: macos-26,      type: macstore },
-          { os: windows-2022,  type: windows },
-          { os: windows-2022,  type: windows-arm },
-          { os: macos-26,      type: ios },
-          { os: windows-2022,  type: android }
+          { os: macos-15,      type: macos }
         ]
     name: Gyroflow for ${{ matrix.targets.type }}
     runs-on: ${{ matrix.targets.os }}
